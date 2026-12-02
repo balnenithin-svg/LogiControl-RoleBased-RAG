@@ -1,5 +1,7 @@
 
 import os
+import re
+import json
 from datetime import datetime, timedelta, timezone
 
 import jwt
@@ -10,17 +12,17 @@ from pydantic import BaseModel, Field
 
 from .rag import RoleBasedRAG
 
-# Load local environment variables
+# Load environment variables
 load_dotenv()
 
 # FastAPI application
 app = FastAPI(
     title="LogiControl Role-Based RAG API",
-    description="AI Logistics Knowledge Assistant",
-    version="1.2.1"
+    description="AI Logistics Control Tower and Customer Operations API",
+    version="1.3.0"
 )
 
-# JWT configuration for existing Railway login
+# JWT configuration
 SECRET_KEY = os.getenv("JWT_SECRET_KEY")
 ALGORITHM = "HS256"
 TOKEN_EXPIRY_HOURS = 2
@@ -32,11 +34,9 @@ security = HTTPBearer()
 
 # Initialize RAG system
 rag = RoleBasedRAG()
-
-# Supabase client initialized inside SupabaseRAG
 supabase = rag.supabase_rag.supabase
 
-# Role-based users for existing Railway login
+# Existing Railway login users
 USERS = {
     "admin": {
         "password": os.getenv("ADMIN_PASSWORD"),
@@ -56,7 +56,6 @@ USERS = {
     }
 }
 
-# Approved application roles
 ALLOWED_ROLES = {
     "admin",
     "operations",
@@ -75,7 +74,7 @@ class ChatRequest(BaseModel):
     question: str = Field(min_length=1, max_length=1000)
 
 
-# Generate Railway JWT token
+# Create Railway JWT
 def create_token(username: str, role: str):
     payload = {
         "sub": username,
@@ -91,7 +90,7 @@ def create_token(username: str, role: str):
     )
 
 
-# Verify existing Railway JWT token
+# Verify Railway JWT
 def get_current_user(
     credentials: HTTPAuthorizationCredentials = Depends(security)
 ):
@@ -137,6 +136,193 @@ def get_current_user(
         )
 
 
+# Extract an order ID such as ORD078 or ORD490
+def extract_order_id(question: str):
+    match = re.search(r"\bORD\d+\b", question, re.IGNORECASE)
+    return match.group(0).upper() if match else None
+
+
+# Convert GPS locations into a consistent list
+def normalize_gps_locations(value):
+    if not value:
+        return []
+
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except (json.JSONDecodeError, TypeError):
+            return []
+
+    if isinstance(value, dict):
+        value = [value]
+
+    if not isinstance(value, list):
+        return []
+
+    return [
+        item for item in value
+        if isinstance(item, dict)
+    ]
+
+
+# Find the latest recorded GPS entry
+def get_latest_gps(monitoring_records):
+    gps_entries = []
+
+    for record in monitoring_records:
+        locations = normalize_gps_locations(
+            record.get("locations")
+        )
+
+        for location in locations:
+            timestamp = location.get("timestamp")
+
+            if not timestamp:
+                continue
+
+            try:
+                parsed_timestamp = datetime.fromisoformat(
+                    str(timestamp).replace("Z", "+00:00")
+                )
+
+                if parsed_timestamp.tzinfo is None:
+                    parsed_timestamp = parsed_timestamp.replace(
+                        tzinfo=timezone.utc
+                    )
+
+                gps_entries.append({
+                    "timestamp": parsed_timestamp,
+                    "coordinates": location.get("coordinates"),
+                    "accuracy": location.get("accuracy"),
+                    "operator": record.get("operator")
+                })
+
+            except (ValueError, TypeError):
+                continue
+
+    if not gps_entries:
+        return None
+
+    latest = max(
+        gps_entries,
+        key=lambda item: item["timestamp"]
+    )
+
+    return {
+        "coordinates": latest["coordinates"],
+        "timestamp": latest["timestamp"].isoformat(),
+        "accuracy": latest["accuracy"],
+        "operator": latest["operator"]
+    }
+
+
+# Build a shipment response using Supabase records
+def build_shipment_answer(order_id: str):
+    try:
+        result = rag.supabase_rag.get_shipment(order_id)
+
+    except Exception as error:
+        print("Shipment lookup error:", repr(error))
+
+        raise HTTPException(
+            status_code=503,
+            detail="Unable to retrieve shipment information right now."
+        )
+
+    if not result:
+        return {
+            "answer": (
+                f"I could not find shipment {order_id} "
+                "in the shipment database. Please check the Order ID."
+            ),
+            "sources": ["orders_logistics"],
+            "source_details": [],
+            "shipment": None
+        }
+
+    shipment = result["shipment"]
+    monitoring_records = result.get("monitoring", [])
+
+    latest_gps = get_latest_gps(monitoring_records)
+
+    delivered_value = shipment.get("isDelivered")
+
+    if isinstance(delivered_value, bool):
+        delivery_status = (
+            "Delivered" if delivered_value else "Not marked as delivered"
+        )
+    else:
+        delivery_status = (
+            str(delivered_value)
+            if delivered_value is not None
+            else "Not available"
+        )
+
+    shipment_details = {
+        "order_id": shipment.get("OrderID"),
+        "pickup_location": shipment.get("PickUpLocation"),
+        "dropoff_location": shipment.get("DropOffLocation"),
+        "delivery_status": delivery_status,
+        "delivered_at": shipment.get("Delivered_at"),
+        "priority": shipment.get("Priority"),
+        "recipient_name": shipment.get("recipientName"),
+        "failure_reason": shipment.get("failureReason"),
+        "last_updated": shipment.get("updatedAt"),
+        "latest_gps": latest_gps
+    }
+
+    answer_lines = [
+        f"Shipment information for {order_id}",
+        "",
+        f"Pickup location: {shipment_details['pickup_location'] or 'Not available'}",
+        f"Drop-off location: {shipment_details['dropoff_location'] or 'Not available'}",
+        f"Delivery status: {delivery_status}",
+        f"Delivered at: {shipment_details['delivered_at'] or 'Not available'}",
+        f"Priority: {shipment_details['priority'] or 'Not available'}"
+    ]
+
+    if latest_gps:
+        answer_lines.extend([
+            "",
+            "Latest recorded GPS information:",
+            f"Coordinates: {latest_gps['coordinates'] or 'Not available'}",
+            f"Recorded at: {latest_gps['timestamp']}",
+            (
+                f"GPS accuracy: {latest_gps['accuracy']}"
+                if latest_gps["accuracy"] is not None
+                and float(latest_gps["accuracy"]) < 100
+                else (
+                    "GPS accuracy: Unreliable "
+                    f"(reported value: {latest_gps['accuracy']})"
+                )
+            ),
+            f"Operator: {latest_gps['operator'] or 'Not available'}",
+            "",
+            "Note: This is the latest recorded GPS location, not necessarily a live location."
+        ])
+    else:
+        answer_lines.extend([
+            "",
+            "GPS information: No valid GPS records were found for this order."
+        ])
+
+    if shipment_details["failure_reason"]:
+        answer_lines.extend([
+            "",
+            f"Previously recorded delivery issue: {shipment_details['failure_reason']}"
+        ])
+
+    return {
+        "answer": "\n".join(answer_lines),
+        "sources": [
+            "orders_logistics",
+            "monitors_logistics"
+        ],
+        "source_details": [],
+        "shipment": shipment_details
+    }
+
+
 # Health check
 @app.get("/")
 def home():
@@ -146,7 +332,7 @@ def home():
     }
 
 
-# Existing Railway login endpoint
+# Existing Railway login
 @app.post("/login")
 def login(request: LoginRequest):
 
@@ -165,10 +351,7 @@ def login(request: LoginRequest):
             detail="Invalid credentials"
         )
 
-    token = create_token(
-        username,
-        user["role"]
-    )
+    token = create_token(username, user["role"])
 
     return {
         "access_token": token,
@@ -179,13 +362,24 @@ def login(request: LoginRequest):
     }
 
 
-# Existing Railway JWT-based RAG chat endpoint
+# Existing Railway JWT-based RAG chat
 @app.post("/chat")
 def chat(
     request: ChatRequest,
     current_user: dict = Depends(get_current_user)
 ):
     try:
+        order_id = extract_order_id(request.question)
+
+        if order_id:
+            result = build_shipment_answer(order_id)
+
+            return {
+                "username": current_user["username"],
+                "role": current_user["role"],
+                **result
+            }
+
         result = rag.ask(
             question=request.question,
             role=current_user["role"]
@@ -198,6 +392,9 @@ def chat(
             "sources": result["sources"]
         }
 
+    except HTTPException:
+        raise
+
     except ValueError as error:
         raise HTTPException(
             status_code=400,
@@ -205,7 +402,7 @@ def chat(
         )
 
     except Exception as error:
-        print("RAG error:", str(error))
+        print("RAG processing error:", repr(error))
 
         raise HTTPException(
             status_code=500,
@@ -213,12 +410,13 @@ def chat(
         )
 
 
-# Supabase-authenticated RAG chat endpoint
+# Supabase-authenticated RAG and shipment chat
 @app.post("/chat/supabase")
 def chat_with_supabase_auth(
     request: ChatRequest,
     credentials: HTTPAuthorizationCredentials = Depends(security)
 ):
+
     # Step 1: Verify Supabase access token
     try:
         auth_response = supabase.auth.get_user(
@@ -227,7 +425,8 @@ def chat_with_supabase_auth(
         auth_user = auth_response.user
 
     except Exception as error:
-        print("Supabase authentication error:", str(error))
+        print("Supabase authentication error:", repr(error))
+
         raise HTTPException(
             status_code=401,
             detail="Invalid or expired Supabase session"
@@ -239,7 +438,7 @@ def chat_with_supabase_auth(
             detail="Supabase user could not be verified"
         )
 
-    # Step 2: Check authenticated user metadata
+    # Step 2: Check account metadata
     app_metadata = getattr(auth_user, "app_metadata", {}) or {}
 
     if str(app_metadata.get("status", "")).lower() == "inactive":
@@ -273,7 +472,7 @@ def chat_with_supabase_auth(
                 detail="Unable to validate account suspension status"
             )
 
-    # Step 3: Retrieve authoritative role from Supabase profiles
+    # Step 3: Retrieve authoritative role from Supabase
     try:
         profile_response = (
             supabase
@@ -287,7 +486,8 @@ def chat_with_supabase_auth(
         profile = profile_response.data
 
     except Exception as error:
-        print("Supabase profile lookup error:", str(error))
+        print("Supabase profile lookup error:", repr(error))
+
         raise HTTPException(
             status_code=503,
             detail="Unable to verify user profile"
@@ -299,7 +499,7 @@ def chat_with_supabase_auth(
             detail="User profile not found"
         )
 
-    # Step 4: Validate actual database role
+    # Step 4: Validate database role
     role = profile.get("role")
 
     if role not in ALLOWED_ROLES:
@@ -308,7 +508,20 @@ def chat_with_supabase_auth(
             detail="Invalid or unauthorized user role"
         )
 
-    # Step 5: Execute role-filtered Supabase RAG
+    # Step 5: Detect order ID and retrieve shipment data
+    order_id = extract_order_id(request.question)
+
+    if order_id:
+        # Shipment lookup is available to authenticated roles.
+        result = build_shipment_answer(order_id)
+
+        return {
+            "username": auth_user.email or str(auth_user.id),
+            "role": role,
+            **result
+        }
+
+    # Step 6: Normal role-filtered RAG for other questions
     try:
         result = rag.ask(
             question=request.question,
@@ -324,13 +537,31 @@ def chat_with_supabase_auth(
         }
 
     except ValueError as error:
+        print("Supabase RAG validation error:", repr(error))
+
         raise HTTPException(
             status_code=400,
             detail=str(error)
         )
 
     except Exception as error:
-        print("Supabase RAG processing error:", str(error))
+        print("Supabase RAG processing error:", repr(error))
+
+        error_message = str(error).lower()
+
+        if any(term in error_message for term in [
+            "503",
+            "unavailable",
+            "high demand",
+            "429",
+            "resource exhausted",
+            "rate limit"
+        ]):
+            raise HTTPException(
+                status_code=503,
+                detail="AI service is temporarily unavailable. Please try again shortly."
+            )
+
         raise HTTPException(
             status_code=500,
             detail="Unable to process the Supabase RAG query"

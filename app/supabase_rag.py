@@ -110,3 +110,44 @@ class SupabaseRAG:
 
         return permitted_results
 
+    def get_shipment(self, order_id: str):
+        """
+        Retrieve shipment details and GPS history for one order.
+        """
+        order_id = order_id.strip()
+
+        if not order_id:
+            raise ValueError("Order ID cannot be empty")
+
+        # Retrieve the matching shipment
+        order_response = (
+            self.supabase
+            .table("orders_logistics")
+            .select("*")
+            .eq("OrderID", order_id)
+            .limit(1)
+            .execute()
+        )
+
+        orders = order_response.data or []
+
+        if not orders:
+            return None
+
+        shipment = orders[0]
+
+        # Retrieve GPS monitoring records for this order
+        monitor_response = (
+            self.supabase
+            .table("monitors_logistics")
+            .select("orderId,operator,locations,createdAt,updatedAt")
+            .eq("orderId", order_id)
+            .execute()
+        )
+
+        monitoring_records = monitor_response.data or []
+
+        return {
+            "shipment": shipment,
+            "monitoring": monitoring_records
+        }
