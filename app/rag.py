@@ -2,6 +2,8 @@
 import os
 import time
 import random
+import threading
+from collections import OrderedDict
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -22,6 +24,15 @@ VECTOR_DIR = BASE_DIR / "vectorstore"
 MAX_GEMINI_ATTEMPTS = 3
 INITIAL_RETRY_DELAY = 2
 MAX_RETRY_DELAY = 8
+
+# Domain classifications are independent of role permissions and are safe to
+# reuse briefly. Bump the version whenever the classifier prompt or behavior
+# changes so cached decisions cannot outlive that change.
+DOMAIN_CLASSIFIER_VERSION = "domain-classifier-v1"
+DOMAIN_CLASSIFICATION_CACHE_TTL_SECONDS = 10 * 60
+DOMAIN_CLASSIFICATION_CACHE_MAX_ENTRIES = 500
+_domain_classification_cache = OrderedDict()
+_domain_classification_cache_lock = threading.Lock()
 
 # Standard refusal for unrelated questions
 OUT_OF_DOMAIN_MESSAGE = (
@@ -252,6 +263,22 @@ class RoleBasedRAG:
         are rejected by default.
         """
 
+        normalized_question = " ".join(question.split()).casefold()
+        cache_key = (DOMAIN_CLASSIFIER_VERSION, normalized_question)
+        now = time.monotonic()
+
+        with _domain_classification_cache_lock:
+            cached = _domain_classification_cache.get(cache_key)
+
+            if cached is not None:
+                expires_at, classification = cached
+
+                if expires_at > now:
+                    _domain_classification_cache.move_to_end(cache_key)
+                    return classification
+
+                del _domain_classification_cache[cache_key]
+
         classifier_prompt = f"""
 You are a strict domain classifier for LogiControl,
 an enterprise logistics control tower.
@@ -299,7 +326,33 @@ USER QUESTION:
 
             print(f"RAG: Domain classification result: {result}")
 
-            return result == "YES"
+            classification = result == "YES"
+
+            with _domain_classification_cache_lock:
+                # Remove expired entries while space is available. The cache
+                # remains bounded even if every entry is still live.
+                current_time = time.monotonic()
+                expired_keys = [
+                    key
+                    for key, (expires_at, _) in _domain_classification_cache.items()
+                    if expires_at <= current_time
+                ]
+                for key in expired_keys:
+                    del _domain_classification_cache[key]
+
+                _domain_classification_cache[cache_key] = (
+                    current_time + DOMAIN_CLASSIFICATION_CACHE_TTL_SECONDS,
+                    classification,
+                )
+                _domain_classification_cache.move_to_end(cache_key)
+
+                while (
+                    len(_domain_classification_cache)
+                    > DOMAIN_CLASSIFICATION_CACHE_MAX_ENTRIES
+                ):
+                    _domain_classification_cache.popitem(last=False)
+
+            return classification
 
         except Exception as error:
 
