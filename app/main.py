@@ -547,7 +547,7 @@ def chat_with_supabase_auth(
     except Exception as error:
         print("Supabase RAG processing error:", repr(error))
 
-        error_message = str(error).lower()
+        error_message = f"{error} {error.__cause__ or ''}".lower()
 
         if any(term in error_message for term in [
             "503",
