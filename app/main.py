@@ -3,14 +3,20 @@ import os
 import re
 import json
 from datetime import datetime, timedelta, timezone
+from threading import Lock
+from uuid import uuid4
 
 import jwt
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Depends
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from pydantic import BaseModel, Field
+from langgraph.types import Command
 
 from .rag import RoleBasedRAG
+from .agent.auth import authenticate_supabase_user
+from .agent.workflow import create_agent_graph
 
 # Load environment variables
 load_dotenv()
@@ -20,6 +26,23 @@ app = FastAPI(
     title="LogiControl Role-Based RAG API",
     description="AI Logistics Control Tower and Customer Operations API",
     version="1.3.0"
+)
+# Allow credentialed browser requests only from explicitly configured origins.
+configured_frontend_origins = os.getenv("FRONTEND_ORIGINS", "")
+allowed_frontend_origins = [
+    origin.strip().rstrip("/")
+    for origin in configured_frontend_origins.split(",")
+    if origin.strip()
+]
+if "http://localhost:3000" not in allowed_frontend_origins:
+    allowed_frontend_origins.append("http://localhost:3000")
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=allowed_frontend_origins,
+    allow_credentials=True,
+    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type"],
 )
 
 # JWT configuration
@@ -35,6 +58,7 @@ security = HTTPBearer()
 # Initialize RAG system
 rag = RoleBasedRAG()
 supabase = rag.supabase_rag.supabase
+agent_graph = create_agent_graph(supabase)
 
 # Existing Railway login users
 USERS = {
@@ -62,6 +86,14 @@ ALLOWED_ROLES = {
     "dispatcher",
     "customer_support"
 }
+AGENT_ALLOWED_ROLES = {
+    "admin",
+    "operations",
+    "dispatcher"
+}
+
+pending_agent_workflows = {}
+pending_agent_workflows_lock = Lock()
 
 
 # Request models
@@ -72,6 +104,14 @@ class LoginRequest(BaseModel):
 
 class ChatRequest(BaseModel):
     question: str = Field(min_length=1, max_length=1000)
+
+class AgentReassignmentRequest(BaseModel):
+    order_id: str = Field(min_length=1, max_length=100)
+    new_operator: str = Field(min_length=1, max_length=150)
+
+
+class AgentDecisionRequest(BaseModel):
+    approved: bool
 
 
 # Create Railway JWT
@@ -135,6 +175,24 @@ def get_current_user(
             detail="Invalid authentication token"
         )
 
+
+# Authenticate Supabase users for agent endpoints
+def get_agent_user(
+    credentials: HTTPAuthorizationCredentials = Depends(security)
+):
+    user = authenticate_supabase_user(
+        supabase,
+        credentials.credentials,
+        ALLOWED_ROLES
+    )
+
+    if user["role"] not in AGENT_ALLOWED_ROLES:
+        raise HTTPException(
+            status_code=403,
+            detail="Your role is not allowed to use reassignment actions."
+        )
+
+    return user
 
 # Extract an order ID such as ORD078 or ORD490
 def extract_order_id(question: str):
@@ -566,3 +624,190 @@ def chat_with_supabase_auth(
             status_code=500,
             detail="Unable to process the Supabase RAG query"
         )
+
+
+# Start a delayed-shipment reassignment workflow
+@app.post("/agent/reassign/start")
+def start_agent_reassignment(
+    request: AgentReassignmentRequest,
+    current_user: dict = Depends(get_agent_user)
+):
+    order_id = request.order_id.strip()
+    new_operator = request.new_operator.strip()
+
+    if not order_id or not new_operator:
+        raise HTTPException(
+            status_code=400,
+            detail="Order ID and new operator are required."
+        )
+
+    thread_id = str(uuid4())
+
+    config = {
+        "configurable": {
+            "thread_id": thread_id
+        }
+    }
+
+    try:
+        result = agent_graph.invoke(
+            {
+                "order_id": order_id,
+                "new_operator": new_operator,
+                "user_id": current_user["user_id"],
+                "role": current_user["role"]
+            },
+            config
+        )
+
+    except Exception:
+        # Avoid logging exception payloads from database/client libraries.
+        print("Agent workflow start failed.")
+
+        raise HTTPException(
+            status_code=500,
+            detail="Unable to start the reassignment workflow."
+        )
+
+    interruptions = result.get("__interrupt__", [])
+
+    if interruptions:
+        interrupt_value = interruptions[0].value
+
+        pending_agent_workflows[thread_id] = {
+            "user_id": current_user["user_id"],
+            "username": current_user["username"],
+            "role": current_user["role"]
+        }
+
+        return {
+            "status": "awaiting_approval",
+            "thread_id": thread_id,
+            "order_id": interrupt_value.get("order_id"),
+            "current_operator": interrupt_value.get("current_operator"),
+            "proposed_operator": interrupt_value.get("proposed_operator"),
+            "approval_message": interrupt_value.get("message"),
+            "approval": interrupt_value,
+            "steps": result.get("steps", [])
+        }
+
+    if result.get("error"):
+        return {
+            "status": "failed",
+            "thread_id": thread_id,
+            "error": result["error"],
+            "steps": result.get("steps", [])
+        }
+
+    # A start call must pause at the approval gate. Never imply success if
+    # the graph returned without an approval interrupt or verified result.
+    if not result.get("result"):
+        return {
+            "status": "failed",
+            "thread_id": thread_id,
+            "error": "The workflow ended without a verified reassignment.",
+            "steps": result.get("steps", [])
+        }
+
+    return {
+        "status": "completed",
+        "thread_id": thread_id,
+        "result": result.get("result"),
+        "steps": result.get("steps", [])
+    }
+
+
+# Approve or reject a pending reassignment
+@app.post("/agent/reassign/{thread_id}/decision")
+def decide_agent_reassignment(
+    thread_id: str,
+    request: AgentDecisionRequest,
+    current_user: dict = Depends(get_agent_user)
+):
+    # Serialize decisions within this API process. A second decision for the
+    # same thread will observe the removed registry entry after the first
+    # resume completes, instead of attempting a duplicate resume.
+    with pending_agent_workflows_lock:
+        pending = pending_agent_workflows.get(thread_id)
+
+        if not pending:
+            raise HTTPException(
+                status_code=404,
+                detail="Pending workflow not found or expired."
+            )
+
+        if pending["user_id"] != current_user["user_id"]:
+            raise HTTPException(
+                status_code=403,
+                detail="You are not authorized to decide this workflow."
+            )
+
+        config = {
+            "configurable": {
+                "thread_id": thread_id
+            }
+        }
+
+        try:
+            result = agent_graph.invoke(
+                Command(resume={"approved": request.approved}),
+                config
+            )
+        except Exception:
+            # Avoid logging exception payloads from database/client libraries.
+            print("Agent approval decision failed.")
+            raise HTTPException(
+                status_code=500,
+                detail="Unable to process the approval decision."
+            )
+
+        interruptions = result.get("__interrupt__", [])
+
+        if interruptions:
+            interrupt_value = interruptions[0].value
+            return {
+                "status": "awaiting_approval",
+                "thread_id": thread_id,
+                "order_id": interrupt_value.get("order_id"),
+                "current_operator": interrupt_value.get("current_operator"),
+                "proposed_operator": interrupt_value.get("proposed_operator"),
+                "approval_message": interrupt_value.get("message"),
+                "approval": interrupt_value,
+                "steps": result.get("steps", [])
+            }
+
+        pending_agent_workflows.pop(thread_id, None)
+
+    if result.get("error"):
+        return {
+            "status": "rejected" if not request.approved else "failed",
+            "thread_id": thread_id,
+            "error": result["error"],
+            "steps": result.get("steps", [])
+        }
+
+    if not request.approved:
+        return {
+            "status": "rejected",
+            "thread_id": thread_id,
+            "message": "Reassignment was rejected. No database update was requested.",
+            "steps": result.get("steps", [])
+        }
+
+    if not result.get("result"):
+        return {
+            "status": "failed",
+            "thread_id": thread_id,
+            "error": "No verified reassignment result was returned.",
+            "steps": result.get("steps", [])
+        }
+
+    return {
+        "status": "completed",
+        "thread_id": thread_id,
+        "result": result.get("result"),
+        "order_id": result.get("result", {}).get("orderId"),
+        "current_operator": result.get("result", {}).get("operator"),
+        "proposed_operator": result.get("result", {}).get("operator"),
+        "steps": result.get("steps", [])
+    }

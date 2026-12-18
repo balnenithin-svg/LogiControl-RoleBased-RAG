@@ -11,3 +11,5 @@ pypdf
 python-multipart
 PyJWT
 supabase==2.34.1
+
+langgraph==1.2.22
