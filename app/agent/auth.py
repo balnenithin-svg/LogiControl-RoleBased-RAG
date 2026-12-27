@@ -1,10 +1,15 @@
 
 from datetime import datetime, timezone
+from typing import Any, Collection
 
 from fastapi import HTTPException
 
 
-def authenticate_supabase_user(supabase, access_token, allowed_roles):
+def authenticate_supabase_user(
+    supabase: Any,
+    access_token: str,
+    allowed_roles: Collection[str],
+) -> dict[str, str]:
     """Verify a Supabase session and return the authenticated user and role."""
 
     try:
@@ -56,7 +61,7 @@ def authenticate_supabase_user(supabase, access_token, allowed_roles):
     try:
         profile_response = (
             supabase.table("profiles")
-            .select("role")
+            .select("role,status")
             .eq("id", str(auth_user.id))
             .maybe_single()
             .execute()
@@ -74,6 +79,22 @@ def authenticate_supabase_user(supabase, access_token, allowed_roles):
             status_code=403,
             detail="User profile not found"
         )
+
+    profile_status = profile.get("status")
+    if profile_status is not None:
+        normalized_status = str(profile_status).strip().casefold()
+
+        if normalized_status == "inactive":
+            raise HTTPException(
+                status_code=403,
+                detail="This account has been deactivated"
+            )
+
+        if normalized_status != "active":
+            raise HTTPException(
+                status_code=403,
+                detail="Invalid or unauthorized user profile status"
+            )
 
     role = profile.get("role")
 

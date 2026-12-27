@@ -176,6 +176,22 @@ def get_current_user(
         )
 
 
+def get_chat_user(
+    credentials: HTTPAuthorizationCredentials = Depends(security)
+):
+    try:
+        return get_current_user(credentials)
+    except HTTPException as error:
+        if error.detail != "Invalid authentication token":
+            raise
+
+    return authenticate_supabase_user(
+        supabase,
+        credentials.credentials,
+        ALLOWED_ROLES
+    )
+
+
 # Authenticate Supabase users for agent endpoints
 def get_agent_user(
     credentials: HTTPAuthorizationCredentials = Depends(security)
@@ -420,166 +436,22 @@ def login(request: LoginRequest):
     }
 
 
-# Existing Railway JWT-based RAG chat
-@app.post("/chat")
-def chat(
-    request: ChatRequest,
-    current_user: dict = Depends(get_current_user)
-):
-    try:
-        order_id = extract_order_id(request.question)
+def _chat_response(request: ChatRequest, current_user: dict):
+    role = current_user["role"]
 
-        if order_id:
-            result = build_shipment_answer(order_id)
-
-            return {
-                "username": current_user["username"],
-                "role": current_user["role"],
-                **result
-            }
-
-        result = rag.ask(
-            question=request.question,
-            role=current_user["role"]
-        )
-
-        return {
-            "username": current_user["username"],
-            "role": current_user["role"],
-            "answer": result["answer"],
-            "sources": result["sources"]
-        }
-
-    except HTTPException:
-        raise
-
-    except ValueError as error:
-        raise HTTPException(
-            status_code=400,
-            detail=str(error)
-        )
-
-    except Exception as error:
-        print("RAG processing error:", repr(error))
-
-        raise HTTPException(
-            status_code=500,
-            detail="Unable to process the RAG query"
-        )
-
-
-# Supabase-authenticated RAG and shipment chat
-@app.post("/chat/supabase")
-def chat_with_supabase_auth(
-    request: ChatRequest,
-    credentials: HTTPAuthorizationCredentials = Depends(security)
-):
-
-    # Step 1: Verify Supabase access token
-    try:
-        auth_response = supabase.auth.get_user(
-            credentials.credentials
-        )
-        auth_user = auth_response.user
-
-    except Exception as error:
-        print("Supabase authentication error:", repr(error))
-
-        raise HTTPException(
-            status_code=401,
-            detail="Invalid or expired Supabase session"
-        )
-
-    if not auth_user:
-        raise HTTPException(
-            status_code=401,
-            detail="Supabase user could not be verified"
-        )
-
-    # Step 2: Check account metadata
-    app_metadata = getattr(auth_user, "app_metadata", {}) or {}
-
-    if str(app_metadata.get("status", "")).lower() == "inactive":
-        raise HTTPException(
-            status_code=403,
-            detail="This account has been deactivated"
-        )
-
-    banned_until = getattr(auth_user, "banned_until", None)
-
-    if banned_until:
-        try:
-            banned_time = datetime.fromisoformat(
-                str(banned_until).replace("Z", "+00:00")
-            )
-
-            if banned_time.tzinfo is None:
-                banned_time = banned_time.replace(
-                    tzinfo=timezone.utc
-                )
-
-            if banned_time > datetime.now(timezone.utc):
-                raise HTTPException(
-                    status_code=403,
-                    detail="This account is currently suspended"
-                )
-
-        except ValueError:
-            raise HTTPException(
-                status_code=401,
-                detail="Unable to validate account suspension status"
-            )
-
-    # Step 3: Retrieve authoritative role from Supabase
-    try:
-        profile_response = (
-            supabase
-            .table("profiles")
-            .select("role")
-            .eq("id", str(auth_user.id))
-            .maybe_single()
-            .execute()
-        )
-
-        profile = profile_response.data
-
-    except Exception as error:
-        print("Supabase profile lookup error:", repr(error))
-
-        raise HTTPException(
-            status_code=503,
-            detail="Unable to verify user profile"
-        )
-
-    if not profile:
-        raise HTTPException(
-            status_code=403,
-            detail="User profile not found"
-        )
-
-    # Step 4: Validate database role
-    role = profile.get("role")
-
-    if role not in ALLOWED_ROLES:
-        raise HTTPException(
-            status_code=403,
-            detail="Invalid or unauthorized user role"
-        )
-
-    # Step 5: Detect order ID and retrieve shipment data
+    # Detect order ID and retrieve shipment data
     order_id = extract_order_id(request.question)
 
     if order_id:
-        # Shipment lookup is available to authenticated roles.
         result = build_shipment_answer(order_id)
 
         return {
-            "username": auth_user.email or str(auth_user.id),
+            "username": current_user["username"],
             "role": role,
             **result
         }
 
-    # Step 6: Normal role-filtered RAG for other questions
+    # Run role-filtered RAG for other questions.
     try:
         result = rag.ask(
             question=request.question,
@@ -587,7 +459,7 @@ def chat_with_supabase_auth(
         )
 
         return {
-            "username": auth_user.email or str(auth_user.id),
+            "username": current_user["username"],
             "role": role,
             "answer": result["answer"],
             "sources": result["sources"],
@@ -624,6 +496,29 @@ def chat_with_supabase_auth(
             status_code=500,
             detail="Unable to process the Supabase RAG query"
         )
+
+
+# Supabase-authenticated RAG chat, with legacy JWT support during migration.
+@app.post("/chat")
+def chat(
+    request: ChatRequest,
+    current_user: dict = Depends(get_chat_user)
+):
+    return _chat_response(request, current_user)
+
+
+# Supabase-authenticated RAG and shipment chat.
+@app.post("/chat/supabase")
+def chat_with_supabase_auth(
+    request: ChatRequest,
+    credentials: HTTPAuthorizationCredentials = Depends(security)
+):
+    current_user = authenticate_supabase_user(
+        supabase,
+        credentials.credentials,
+        ALLOWED_ROLES
+    )
+    return _chat_response(request, current_user)
 
 
 # Start a delayed-shipment reassignment workflow

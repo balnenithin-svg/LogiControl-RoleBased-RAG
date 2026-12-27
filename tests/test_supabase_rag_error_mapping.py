@@ -18,7 +18,7 @@ class FakeProfileQuery:
         return self
 
     def execute(self):
-        return SimpleNamespace(data={"role": "admin"})
+        return SimpleNamespace(data={"role": "admin", "status": "Active"})
 
 
 class FakeSupabase:
