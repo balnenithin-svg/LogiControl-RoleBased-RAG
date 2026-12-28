@@ -16,6 +16,10 @@ from langgraph.types import Command
 
 from .rag import RoleBasedRAG
 from .agent.auth import authenticate_supabase_user
+from .agent.tools import (
+    create_shipment_listing_graph,
+    extract_shipment_listing_params,
+)
 from .agent.workflow import create_agent_graph
 
 # Load environment variables
@@ -58,7 +62,9 @@ security = HTTPBearer()
 # Initialize RAG system
 rag = RoleBasedRAG()
 supabase = rag.supabase_rag.supabase
+_default_supabase_rag = rag.supabase_rag
 agent_graph = create_agent_graph(supabase)
+shipment_listing_graph = create_shipment_listing_graph(rag.supabase_rag)
 
 # Existing Railway login users
 USERS = {
@@ -436,6 +442,44 @@ def login(request: LoginRequest):
     }
 
 
+def build_shipment_listing_answer(question: str, role: str):
+    if role not in ALLOWED_ROLES:
+        raise HTTPException(
+            status_code=403,
+            detail="Invalid or unauthorized user role"
+        )
+
+    graph = (
+        shipment_listing_graph
+        if getattr(rag, "supabase_rag", None) is _default_supabase_rag
+        else create_shipment_listing_graph(rag.supabase_rag)
+    )
+
+    try:
+        result = graph.invoke({
+            "question": question,
+            "role": role,
+        })
+    except ValueError as error:
+        raise HTTPException(
+            status_code=400,
+            detail=str(error)
+        )
+    except Exception as error:
+        print("Shipment listing error:", repr(error))
+        raise HTTPException(
+            status_code=503,
+            detail="Unable to retrieve shipment listings right now."
+        )
+
+    return {
+        "answer": result.get("answer", ""),
+        "sources": ["orders_logistics", "monitors_logistics"],
+        "source_details": [],
+        "shipments": result.get("shipments", []),
+    }
+
+
 def _chat_response(request: ChatRequest, current_user: dict):
     role = current_user["role"]
 
@@ -444,6 +488,16 @@ def _chat_response(request: ChatRequest, current_user: dict):
 
     if order_id:
         result = build_shipment_answer(order_id)
+
+        return {
+            "username": current_user["username"],
+            "role": role,
+            **result
+        }
+
+    # Detect natural-language shipment listing by delivery status
+    if extract_shipment_listing_params(request.question):
+        result = build_shipment_listing_answer(request.question, role)
 
         return {
             "username": current_user["username"],

@@ -151,3 +151,136 @@ class SupabaseRAG:
             "shipment": shipment,
             "monitoring": monitoring_records
         }
+
+    @staticmethod
+    def _normalize_listing_status(status: str) -> str:
+        normalized = " ".join(str(status or "").strip().lower().replace("_", " ").split())
+        aliases = {
+            "in transit": "in_transit",
+            "intransit": "in_transit",
+            "shipped": "shipped",
+            "delayed": "delayed",
+            "delay": "delayed",
+            "delivered": "delivered",
+        }
+        if normalized not in aliases:
+            raise ValueError(
+                "Unsupported delivery status. Supported statuses are: "
+                "In Transit, Shipped, Delayed, and Delivered."
+            )
+        return aliases[normalized]
+
+    @staticmethod
+    def _derive_delivery_status(row: dict) -> str:
+        is_delivered = (
+            row.get("isDelivered") is True
+            or row.get("Delivered_at") is not None
+        )
+        if is_delivered:
+            return "Delivered"
+
+        failure_reason = str(row.get("failureReason") or "").strip()
+        if failure_reason and failure_reason.casefold() != "not recorded":
+            return "Delayed"
+
+        allocated_bike = row.get("AllocatedBikeID")
+        if allocated_bike is not None and str(allocated_bike).strip() != "":
+            return "In Transit"
+
+        return "Not marked as delivered"
+
+    def list_shipments_by_status(
+        self,
+        status: str,
+        limit: int = 5,
+        role: str | None = None,
+    ) -> list[dict]:
+        """
+        Retrieve shipments filtered by delivery status with assigned operator.
+        """
+        if role is not None:
+            normalized_role = str(role).lower().strip()
+            if normalized_role not in ROLE_DOCUMENT_IDS:
+                raise ValueError("Invalid user role")
+
+        canonical_status = self._normalize_listing_status(status)
+
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+            raise ValueError("Result limit must be a positive integer.")
+
+        bounded_limit = min(limit, 50)
+
+        query = (
+            self.supabase
+            .table("orders_logistics")
+            .select(
+                "OrderID,isDelivered,Delivered_at,failureReason,"
+                "AllocatedBikeID,Priority,updatedAt"
+            )
+        )
+
+        if canonical_status == "delivered":
+            query = query.eq("isDelivered", True).limit(bounded_limit)
+        else:
+            query = query.eq("isDelivered", False)
+
+        order_response = query.execute()
+        rows = order_response.data or []
+
+        matched_rows = []
+        for row in rows:
+            derived = self._derive_delivery_status(row)
+
+            if canonical_status == "delivered" and derived == "Delivered":
+                matched_rows.append((row, derived))
+            elif canonical_status == "delayed" and derived == "Delayed":
+                matched_rows.append((row, derived))
+            elif canonical_status == "in_transit" and derived == "In Transit":
+                matched_rows.append((row, derived))
+            elif canonical_status == "shipped":
+                allocated = row.get("AllocatedBikeID")
+                has_carrier = (
+                    allocated is not None and str(allocated).strip() != ""
+                )
+                if derived != "Delivered" and derived != "Delayed" and has_carrier:
+                    matched_rows.append((row, "Shipped"))
+
+            if len(matched_rows) >= bounded_limit:
+                break
+
+        if not matched_rows:
+            return []
+
+        order_ids = [
+            row.get("OrderID")
+            for row, _ in matched_rows
+            if row.get("OrderID")
+        ]
+
+        operators_by_order: dict[str, str] = {}
+        if order_ids:
+            monitor_response = (
+                self.supabase
+                .table("monitors_logistics")
+                .select("orderId,operator")
+                .in_("orderId", order_ids)
+                .execute()
+            )
+            for record in (monitor_response.data or []):
+                oid = record.get("orderId")
+                op = str(record.get("operator") or "").strip()
+                if oid and op and oid not in operators_by_order:
+                    operators_by_order[oid] = op
+
+        results = []
+        for row, display_status in matched_rows:
+            oid = row.get("OrderID")
+            priority = row.get("Priority")
+            results.append({
+                "order_id": oid,
+                "delivery_status": display_status,
+                "operator": operators_by_order.get(oid),
+                "priority": str(priority) if priority is not None else None,
+            })
+
+        return results
